@@ -1,0 +1,10 @@
+{
+  "name": "telegram-mini-game",
+  "version": "1.0.0",
+  "dependencies": {
+    "@ton/ton": "^14.0.0",
+    "@ton/crypto": "^3.3.0",
+    "@vercel/node": "^2.0.0",
+    "mongodb": "^5.0.0"
+  }
+}
