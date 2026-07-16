@@ -9,7 +9,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method === 'OPTIONS') return res.status(200).end();
 
   try {
-    const db = await getDatabase();
+    const { db } = await getDatabase();
     const collection = db.collection('usuarios');
 
     // GET - Ver fazenda de outro jogador
@@ -49,22 +49,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       if (sucesso) {
         const roubo = 5000; // Valor fixo por enquanto
-        
+
         // Marcar como roubado
         const fazendaAtualizada = owner.fazenda.map((s: any) =>
           s.id === slotId ? { ...s, roubado: true } : s
         );
-
         await collection.updateOne(
           { userId: parseInt(ownerId) },
-          { 
-            $set: { 
+          {
+            $set: {
               fazenda: fazendaAtualizada,
               notificacao: `🦝 Alguém roubou ${roubo} tickets da sua colheita!`
             }
           }
         );
-
         return res.json({ success: true, roubo, mensagem: `Você roubou ${roubo} tickets!` });
       } else {
         return res.json({ success: false, error: 'Você foi pego! O fazendeiro te viu.' });
