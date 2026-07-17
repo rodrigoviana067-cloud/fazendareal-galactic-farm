@@ -1,6 +1,7 @@
-// api/sacar.ts - VERSÃO CORRIGIDA
+// api/sacar.ts - VERSÃO COM AUTENTICAÇÃO
 import { VercelRequest, VercelResponse } from '@vercel/node';
 import { getDatabase, SaldoManager } from '../utils/saldoManager';
+import { verificarTelegramInitData } from '../utils/verifyTelegram';
 import {
   Address,
   toNano,
@@ -21,6 +22,7 @@ const ADMIN_JETTON_WALLET_RAW = '0:1e68b2d87d0c49f596225407948623baaa4457c400940
 
 const TONCENTER_URL = 'https://toncenter.com/api/v2/jsonRPC';
 const TONCENTER_API_KEY = process.env.TONCENTER_API_KEY;
+const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -31,8 +33,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Método não permitido' });
 
   try {
-    const { userId, amount, destinationAddress } = req.body;
-    if (!userId || !amount || !destinationAddress) {
+    // ANTES: pegava userId direto do corpo da requisição, sem checar quem tava pedindo.
+    const { initData, amount, destinationAddress } = req.body;
+
+    if (!BOT_TOKEN) {
+      console.error('❌ TELEGRAM_BOT_TOKEN não configurado nas variáveis de ambiente');
+      return res.status(500).json({ error: 'Configuração do servidor incompleta' });
+    }
+    if (!initData) {
+      return res.status(401).json({ error: 'Sessão do Telegram ausente' });
+    }
+
+    const verificacao = verificarTelegramInitData(initData, BOT_TOKEN);
+    if (!verificacao.valido || !verificacao.userId) {
+      console.warn('⚠️ Tentativa de saque com initData inválido');
+      return res.status(401).json({ error: 'Sessão inválida ou expirada' });
+    }
+
+    // A partir daqui, numericUserId vem do initData VERIFICADO — nunca do corpo da requisição.
+    const numericUserId = verificacao.userId;
+
+    if (!amount || !destinationAddress) {
       return res.status(400).json({ error: 'Campos obrigatórios faltando' });
     }
     if (amount < MIN_SAQUE) {
@@ -41,9 +62,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const { db } = await getDatabase();
     const manager = new SaldoManager(db);
-    const numericUserId = parseInt(userId);
     const user = await manager.getOrCreateUser(numericUserId);
-    
+
     if (user.saldo < amount) {
       return res.status(400).json({ error: 'Saldo insuficiente', saldoAtual: user.saldo });
     }
@@ -56,10 +76,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const mnemonic = process.env.TESOURARIA_SEED_PHRASE?.split(' ');
     if (!mnemonic || mnemonic.length !== 24) throw new Error('Seed phrase inválida');
-    
+
     const keyPair = await mnemonicToPrivateKey(mnemonic);
     const wallet = WalletContractV5R1.create({ workChain: 0, publicKey: keyPair.publicKey });
-    
+
     // Verificação de segurança
     const derivedRaw = wallet.address.toRawString();
     const adminRaw = Address.parse(ADMIN_WALLET).toRawString();
@@ -70,34 +90,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const seqno = await wallet.getSeqno(provider);
     const destino = Address.parse(destinationAddress);
 
-    // ✅ CORREÇÃO 1: Query ID único e válido
     const queryId = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
-    
-    // ✅ CORREÇÃO 2: Forward payload correto (comentário opcional)
+
     const comentario = `Saque ${amount} TERRA`;
     const forwardPayload = beginCell()
-      .storeUint(0, 32)  // OpCode 0 = TextComment
+      .storeUint(0, 32)
       .storeStringTail(comentario)
       .endCell();
 
-    // ✅ CORREÇÃO 3: Aumentar forward TON amount
     const forwardTonAmount = 150_000_000n; // 0.15 TON
 
-    // ✅ CORREÇÃO 4: Corpo da transferência Jetton
     const transferBody = beginCell()
-      .storeUint(0xf8a7ea5, 32)        // op::transfer
-      .storeUint(queryId, 64)          // query_id único
-      .storeCoins(valorNano)           // amount
-      .storeAddress(destino)           // destination
-      .storeAddress(wallet.address)    // response_destination
-      .storeBit(0)                     // custom_payload: null
-      .storeCoins(forwardTonAmount)    // forward_ton_amount
-      .storeBit(1)                     // forward_payload in ref
-      .storeRef(forwardPayload)        // forward_payload
+      .storeUint(0xf8a7ea5, 32)
+      .storeUint(queryId, 64)
+      .storeCoins(valorNano)
+      .storeAddress(destino)
+      .storeAddress(wallet.address)
+      .storeBit(0)
+      .storeCoins(forwardTonAmount)
+      .storeBit(1)
+      .storeRef(forwardPayload)
       .endCell();
 
     console.log("📤 Enviando transferência:", {
       seqno,
+      userId: numericUserId,
       queryId: queryId.toString(),
       amount: valorNano.toString(),
       destination: destinationAddress,
@@ -110,7 +127,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       messages: [
         internal({
           to: jettonWalletAddress,
-          value: toNano('0.35'),  // ✅ AUMENTADO: 0.35 TON para garantir gas
+          value: toNano('0.35'),
           body: transferBody,
           bounce: true
         })
@@ -118,10 +135,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS
     });
 
-    const operacao = { 
-      type: 'withdraw' as const, 
-      amount, 
-      description: `Saque ${amount} TERRA para ${destinationAddress.slice(0, 10)}...` 
+    const operacao = {
+      type: 'withdraw' as const,
+      amount,
+      description: `Saque ${amount} TERRA para ${destinationAddress.slice(0, 10)}...`
     };
     await manager.debitarTERRA(numericUserId, amount, operacao);
 
